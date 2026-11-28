@@ -54,4 +54,4 @@ services:
     routes:
       - type: rewrite
         source: /api/*
-        destination: https://lomi-api.onrender.com/*
+        destination: https://lomi-api-111p.onrender.com/*
