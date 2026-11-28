@@ -41,6 +41,26 @@ colima start --cpu 4 --memory 6
 #   { "cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"] }
 ```
 
+### Deploying to Render (free)
+
+[render.yaml](render.yaml) is a Render Blueprint for the whole stack on free plans: in Render, **New → Blueprint**, pick the repo, and paste a `GEMINI_API_KEY` when asked (it's stored in Render, never in the repo). The first build takes about 5–10 minutes.
+
+| Resource | What it runs |
+|---|---|
+| `lomi-web` (static site) | The UI. Rewrites `/api/*` to the API's public URL. |
+| `lomi-api` (Docker web service) | [docker/start-all.sh](docker/start-all.sh): migrations and seed, then the API and the worker in one container. If either process dies, the container exits and Render restarts it. |
+| `lomi-db` (Postgres) | System of record. |
+| `lomi-redis` (Key Value, `noeviction`) | BullMQ. |
+
+Free-tier trade-offs, and how the design absorbs them:
+
+- **The API sleeps after 15 idle minutes**, so the first request after a pause takes about a minute. On wake, the worker's startup sweep re-queues anything that was in flight. That's the same recovery path as a container restart.
+- **Free Key Value is memory-only** and loses its data on restart. Harmless here: Redis only coordinates work, and the sweep rebuilds the queue from Postgres.
+- **Free Postgres expires 30 days after creation.**
+- **API and worker share one service** to stay within the free monthly instance hours. Locally, Compose runs them as separate containers.
+- **Service names are global on Render.** If `lomi-api` is taken, Render adds a suffix; update the rewrite destination in `render.yaml` to match.
+- **The deployed URL is public, and every upload spends Gemini credit.** Set a spending cap on the key in Google AI Studio.
+
 ### Developing without Docker for the apps
 
 ```sh
@@ -247,7 +267,7 @@ Errors are always `{ "error": { "code", "message" } }`.
 - **Slim production images.** The Node image (1.3 GB) contains the whole workspace with dev dependencies; `turbo prune` and a production install would shrink it a lot.
 - **Cost and quality tracking:** token counts per run, prompt versions, and a small evaluation set over the fixtures to catch prompt regressions.
 - **Browser end-to-end tests** (Playwright) over the upload → review → re-upload flow.
-- **A deployment.** Not done; the stack would map directly onto a managed Postgres and Redis plus two containers.
+- **Abuse protection for the public deployment:** authentication or a per-day upload cap. Today only the provider-side spending cap limits cost.
 
 ## At 10,000 documents
 
