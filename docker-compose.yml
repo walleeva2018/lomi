@@ -1,0 +1,83 @@
+name: lomi-extraction
+
+# Runs the same on Docker Desktop and Colima (Compose >= 2.24, BuildKit or the
+# legacy builder). Host ports can be overridden when a default is taken, e.g.
+#   WEB_PORT=8081 POSTGRES_PORT=5433 docker compose up
+# (or set them in .env).
+
+x-node-app: &node-app
+  # No fixed image name: images stay scoped to the compose project, and BuildKit
+  # builds the shared target once and reuses it for migrate, api and worker.
+  build: { context: ., target: node-app }
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    DATABASE_URL: postgresql://lomi:lomi@postgres:5432/lomi
+    REDIS_URL: redis://redis:6379
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: lomi
+      POSTGRES_PASSWORD: lomi
+      POSTGRES_DB: lomi
+    # Published on localhost only: for integration tests and inspection.
+    ports: ["127.0.0.1:${POSTGRES_PORT:-5432}:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lomi -d lomi"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:${REDIS_PORT:-6379}:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # One-shot: apply migrations, then seed version 1 of the fixtures (idempotent).
+  migrate:
+    <<: *node-app
+    command: ["sh", "-c", "pnpm --filter @lomi/db db:deploy && pnpm --filter @lomi/db db:seed"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    <<: *node-app
+    command: ["node", "apps/api/dist/index.js"]
+    ports: ["127.0.0.1:${API_PORT:-3000}:3000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  worker:
+    <<: *node-app
+    command: ["node", "apps/worker/dist/index.js"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  web:
+    build: { context: ., target: web }
+    ports: ["${WEB_PORT:-8080}:80"]
+    # Wait for the API so the first page load never hits a 502.
+    depends_on:
+      api: { condition: service_healthy }
+    restart: unless-stopped
+
+volumes:
+  pgdata:

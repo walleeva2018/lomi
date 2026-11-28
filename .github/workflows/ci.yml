@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint, typecheck, test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      # Integration tests create one database per package on this server
+      # (lomi_test_db, lomi_test_api, lomi_test_worker) and migrate them.
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: lomi
+          POSTGRES_PASSWORD: lomi
+          POSTGRES_DB: lomi
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U lomi -d lomi"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      DATABASE_URL_TEST: postgresql://lomi:lomi@localhost:5432/lomi_test
+      TURBO_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      # Version comes from "packageManager" in package.json.
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # Turbo builds dependencies (and generates the Prisma client) first.
+      - name: Lint, typecheck, unit tests
+        run: pnpm turbo run lint typecheck test
+
+      # Uses a fake LLM: no API key needed, no model calls, no cost.
+      - name: Integration tests (Postgres)
+        run: pnpm turbo run test:integration
+
+  docker:
+    name: Docker images build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build all compose images
+        run: docker compose build

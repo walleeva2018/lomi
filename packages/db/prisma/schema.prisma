@@ -1,0 +1,190 @@
+// Postgres is the system of record. Redis only coordinates work; everything a
+// user can see (statuses, values, reviews, run outcomes) lives here.
+//
+// Nothing is ever deleted: versions, runs, values and reviews are append-mostly,
+// and relations use onDelete: Restrict so a stray delete fails loudly.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+  runtime             = "nodejs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum DocumentType {
+  invoice
+  lease
+  market_report
+}
+
+/// Lifecycle of one version's extraction. The API exposes the current version's
+/// status; `superseded` only ever applies to a non-current version.
+enum VersionStatus {
+  queued
+  extracting
+  extracted
+  failed
+  superseded
+}
+
+enum RunStatus {
+  queued
+  running
+  succeeded
+  failed
+  /// Lease expired (worker died) or the version was superseded mid-run.
+  abandoned
+}
+
+enum FieldType {
+  string
+  date
+  money
+  number
+  percent
+}
+
+/// Denormalised from the latest review so list/progress queries don't scan reviews.
+enum ReviewState {
+  pending
+  approved
+  corrected
+}
+
+enum ReviewAction {
+  approve
+  correct
+}
+
+model Document {
+  id        String       @id @default(uuid())
+  type      DocumentType
+  title     String
+  createdAt DateTime     @default(now()) @map("created_at")
+
+  versions DocumentVersion[]
+
+  @@map("documents")
+}
+
+model DocumentVersion {
+  id         String        @id @default(uuid())
+  documentId String        @map("document_id")
+  version    Int
+  sha256     String
+  /// Parsed PDF text, stored once so evidence validation and the review UI for
+  /// version N always use N's own text, even after N+1 exists.
+  parsedText String?       @map("parsed_text")
+  status     VersionStatus @default(queued)
+  attempts   Int           @default(0)
+  lastError  String?       @map("last_error")
+  createdAt  DateTime      @default(now()) @map("created_at")
+  updatedAt  DateTime      @updatedAt @map("updated_at")
+
+  document Document         @relation(fields: [documentId], references: [id], onDelete: Restrict)
+  file     VersionFile?
+  runs     ExtractionRun[]
+  values   ExtractedValue[]
+
+  @@unique([documentId, version])
+  @@index([status])
+  @@map("document_versions")
+}
+
+/// PDF bytes live in their own table so ordinary version queries never load them.
+model VersionFile {
+  versionId   String @id @map("version_id")
+  bytes       Bytes
+  contentType String @default("application/pdf") @map("content_type")
+  sizeBytes   Int    @map("size_bytes")
+
+  version DocumentVersion @relation(fields: [versionId], references: [id], onDelete: Restrict)
+
+  @@map("version_files")
+}
+
+/// One row per extraction attempt. At most one active (queued/running) run per
+/// version — enforced by a partial unique index added by hand in the migration.
+model ExtractionRun {
+  id             String    @id @default(uuid())
+  versionId      String    @map("version_id")
+  status         RunStatus @default(queued)
+  model          String?
+  prompt         String?
+  /// Raw LLM response, kept verbatim for debugging.
+  rawResponse    Json?     @map("raw_response")
+  error          String?
+  /// Worker heartbeat: a running run whose lease has expired is considered dead.
+  leaseExpiresAt DateTime? @map("lease_expires_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  startedAt      DateTime? @map("started_at")
+  finishedAt     DateTime? @map("finished_at")
+
+  version DocumentVersion  @relation(fields: [versionId], references: [id], onDelete: Restrict)
+  values  ExtractedValue[]
+
+  @@index([versionId])
+  @@index([status, leaseExpiresAt])
+  @@map("extraction_runs")
+}
+
+/// One row per (version, field). The unique constraint makes extraction
+/// idempotent: a second run for the same version cannot add duplicates.
+model ExtractedValue {
+  id              String      @id @default(uuid())
+  versionId       String      @map("version_id")
+  runId           String      @map("run_id")
+  field           String
+  fieldType       FieldType   @map("field_type")
+  /// Normalised value (ISO date, decimal string, ...). Null means a gap.
+  value           String?
+  gapReason       String?     @map("gap_reason")
+  /// Verbatim quote from this version's parsed text, plus where it was found.
+  evidenceText    String?     @map("evidence_text")
+  evidenceStart   Int?        @map("evidence_start")
+  evidenceEnd     Int?        @map("evidence_end")
+  /// Normalised evidence used to compare against the previous version.
+  evidenceKey     String?     @map("evidence_key")
+  /// Same field in the previous extracted version, if any.
+  previousValueId String?     @map("previous_value_id")
+  reviewState     ReviewState @default(pending) @map("review_state")
+  /// True while the current review was inherited from the previous version.
+  carriedOver     Boolean     @default(false) @map("carried_over")
+  createdAt       DateTime    @default(now()) @map("created_at")
+  updatedAt       DateTime    @updatedAt @map("updated_at")
+
+  version       DocumentVersion  @relation(fields: [versionId], references: [id], onDelete: Restrict)
+  run           ExtractionRun    @relation(fields: [runId], references: [id], onDelete: Restrict)
+  previousValue ExtractedValue?  @relation("ValueLineage", fields: [previousValueId], references: [id], onDelete: Restrict)
+  nextValues    ExtractedValue[] @relation("ValueLineage")
+  reviews       Review[]
+
+  @@unique([versionId, field])
+  @@map("extracted_values")
+}
+
+/// Append-only. A correction lives beside the extracted value rather than
+/// overwriting it; the effective value is the latest review's correctedValue,
+/// falling back to ExtractedValue.value.
+model Review {
+  id                  String       @id @default(uuid())
+  valueId             String       @map("value_id")
+  action              ReviewAction
+  correctedValue      String?      @map("corrected_value")
+  note                String?
+  /// Set when this review was copied forward from the previous version.
+  carriedFromReviewId String?      @map("carried_from_review_id")
+  createdAt           DateTime     @default(now()) @map("created_at")
+
+  value       ExtractedValue @relation(fields: [valueId], references: [id], onDelete: Restrict)
+  carriedFrom Review?        @relation("ReviewLineage", fields: [carriedFromReviewId], references: [id], onDelete: Restrict)
+  carriedTo   Review[]       @relation("ReviewLineage")
+
+  @@index([valueId, createdAt])
+  @@map("reviews")
+}

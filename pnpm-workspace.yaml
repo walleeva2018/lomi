@@ -1,0 +1,48 @@
+packages:
+  - apps/*
+  - packages/*
+
+# Single source of truth for shared dependency versions (referenced as "catalog:").
+catalog:
+  "@tanstack/react-query": 5.108.4
+  "@testing-library/dom": 10.4.2
+  "@testing-library/react": 16.3.3
+  "@testing-library/user-event": 14.6.13
+  "jsdom": 31.0.1
+  "@eslint/js": 10.0.1
+  "@fastify/cors": 11.4.3
+  "@fastify/multipart": 10.1.9
+  "@google/genai": 3.6.1
+  "@prisma/adapter-pg": 7.10.1
+  "@prisma/client": 7.10.1
+  "@types/node": 22.20.7
+  "@types/pg": 8.23.1
+  "@types/react": 19.3.3
+  "@types/react-dom": 19.3.0
+  "@vitejs/plugin-react": 6.3.0
+  bullmq: 6.7.10
+  eslint: 10.16.0
+  eslint-plugin-react-hooks: 7.1.1
+  fastify: 5.12.8
+  globals: 17.14.0
+  ioredis: 6.1.0
+  pg: 8.23.1
+  prisma: 7.10.1
+  react: 19.3.1
+  react-dom: 19.3.1
+  tsx: 4.23.15
+  turbo: 2.11.13
+  typescript: 6.0.3
+  typescript-eslint: 8.74.0
+  unpdf: 2.2.3
+  vite: 8.4.0
+  vitest: 5.1.2
+  zod: 4.6.7
+
+# Dependency install scripts are blocked by default; allow only what needs them.
+allowBuilds:
+  "@prisma/engines": true
+  prisma: true
+  esbuild: true
+  msgpackr-extract: true
+  protobufjs: false
